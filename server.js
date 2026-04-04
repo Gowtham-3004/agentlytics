@@ -29,6 +29,27 @@ function getHiddenFolders() {
   return readConfig().hiddenProjects || [];
 }
 
+// Pricing freshness check
+const PRICING_PATH = path.join(__dirname, 'pricing.json');
+function getPricingFreshness() {
+  try {
+    const { _meta } = JSON.parse(fs.readFileSync(PRICING_PATH, 'utf-8'));
+    const lastVerified = _meta?.lastVerified; // "YYYY-MM"
+    if (!lastVerified) return { stale: false };
+    const [y, m] = lastVerified.split('-').map(Number);
+    const verifiedDate = new Date(y, m - 1, 1);
+    const staleDays = Math.floor((Date.now() - verifiedDate.getTime()) / 86400000);
+    return { stale: staleDays > 60, staleDays, lastVerified };
+  } catch { return { stale: false }; }
+}
+
+// Simple CSV builder
+function toCsv(rows, keys) {
+  const header = keys.join(',');
+  const lines = rows.map(r => keys.map(k => JSON.stringify(r[k] ?? '')).join(','));
+  return [header, ...lines].join('\n');
+}
+
 // ============================================================
 // API endpoints — all reads from SQLite cache
 // ============================================================
@@ -72,6 +93,7 @@ app.get('/api/chats', (req, res) => {
     const opts = {
       editor: req.query.editor || null,
       folder: req.query.folder || null,
+      search: req.query.search || null,
       named: req.query.named !== 'false',
       limit: req.query.limit ? parseInt(req.query.limit) : 200,
       offset: req.query.offset ? parseInt(req.query.offset) : 0,
@@ -94,6 +116,7 @@ app.get('/api/chats', (req, res) => {
         bubbleCount: c.bubble_count,
         topModel: c.top_model || null,
         cost: c.cost || 0,
+        durationMs: c.duration_ms || 0,
       })),
     });
   } catch (err) {
@@ -324,7 +347,64 @@ app.get('/api/refetch', async (req, res) => {
 // ============================================================
 
 app.get('/api/config', (req, res) => {
-  res.json(readConfig());
+  res.json({ ...readConfig(), pricingFreshness: getPricingFreshness() });
+});
+
+app.get('/api/export/sessions.csv', (req, res) => {
+  try {
+    const opts = {
+      editor: req.query.editor || null,
+      folder: req.query.folder || null,
+      search: req.query.search || null,
+      named: req.query.named !== 'false',
+      limit: 10000,
+      offset: 0,
+      ...parseDateOpts(req.query),
+      hiddenFolders: getHiddenFolders(),
+    };
+    const rows = cache.getCachedChats(opts).map(c => ({
+      id: c.id,
+      name: c.name || '',
+      source: c.source,
+      mode: c.mode || '',
+      folder: c.folder || '',
+      createdAt: c.created_at ? new Date(c.created_at).toISOString() : '',
+      lastUpdatedAt: c.last_updated_at ? new Date(c.last_updated_at).toISOString() : '',
+      bubbleCount: c.bubble_count,
+      topModel: c.top_model || '',
+      cost: c.cost || 0,
+      durationMs: c.duration_ms || 0,
+    }));
+    const csv = toCsv(rows, ['id', 'name', 'source', 'mode', 'folder', 'createdAt', 'lastUpdatedAt', 'bubbleCount', 'topModel', 'cost', 'durationMs']);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="sessions.csv"');
+    res.send(csv);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/export/costs.csv', (req, res) => {
+  try {
+    const opts = {
+      editor: req.query.editor || null,
+      ...parseDateOpts(req.query),
+      hiddenFolders: getHiddenFolders(),
+    };
+    const data = cache.getCostAnalytics(opts);
+    const rows = (data.byModel || []).map(m => ({
+      model: m.model,
+      cost: m.cost,
+      sessions: m.sessions,
+      avgCostPerSession: m.avgCostPerSession,
+    }));
+    const csv = toCsv(rows, ['model', 'cost', 'sessions', 'avgCostPerSession']);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="costs.csv"');
+    res.send(csv);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.put('/api/config', (req, res) => {

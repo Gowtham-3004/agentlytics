@@ -371,4 +371,14 @@ function getMCPServers() {
   return results;
 }
 
-module.exports = { name, labels, getChats, getMessages, getMCPServers };
+function getArtifacts(folder) {
+  const { scanArtifacts } = require('./base');
+  return scanArtifacts(folder, {
+    editor: 'opencode',
+    label: 'OpenCode',
+    files: ['OPENCODE.md'],
+    dirs: ['.opencode'],
+  });
+}
+
+module.exports = { name, labels, getChats, getMessages, getMCPServers, getArtifacts };

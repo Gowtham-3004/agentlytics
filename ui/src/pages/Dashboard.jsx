@@ -163,6 +163,21 @@ export default function Dashboard({ overview }) {
     }],
   } : null
 
+  const tokenVelocityData = stats?.velocity?.length > 1 ? {
+    labels: stats.velocity.map(v => v.month.substring(2)),
+    datasets: [{
+      label: 'Avg tokens/session',
+      data: stats.velocity.map(v => Math.round(v.avgTokens || 0)),
+      borderColor: '#06b6d4',
+      backgroundColor: '#06b6d420',
+      borderWidth: 2,
+      tension: 0.3,
+      pointRadius: 2,
+      pointHoverRadius: 4,
+      fill: true,
+    }],
+  } : null
+
   const tk = stats?.tokens
   const totalInputAll = tk ? tk.input + tk.cacheRead + (tk.cacheWrite || 0) : 0
   const cacheHitRate = totalInputAll > 0 ? ((tk.cacheRead / totalInputAll) * 100).toFixed(1) : 0
@@ -413,6 +428,23 @@ export default function Dashboard({ overview }) {
             </div>
           </div>
         )}
+
+        {/* Token velocity trend */}
+        {tokenVelocityData ? (
+          <div className="card p-3">
+            <SectionTitle>token velocity <span style={{ color: 'var(--c-text3)' }}>(avg tokens/session)</span></SectionTitle>
+            <div style={{ height: 180 }}>
+              <Line data={tokenVelocityData} options={{
+                responsive: true, maintainAspectRatio: false,
+                scales: {
+                  x: { grid: { display: false }, ticks: { color: txtDim, font: { size: 8, family: MONO }, maxRotation: 0 } },
+                  y: { grid: { color: gridColor }, ticks: { color: txtDim, font: { size: 8, family: MONO }, callback: v => v >= 1000 ? (v/1000).toFixed(0)+'k' : v }, beginAtZero: true },
+                },
+                plugins: noLegend,
+              }} />
+            </div>
+          </div>
+        ) : null}
 
         {/* Modes */}
         <div className="card p-3">

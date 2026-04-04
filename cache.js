@@ -7,7 +7,7 @@ const { calculateCost, getModelPricing, normalizeModelName } = require('./pricin
 
 const CACHE_DIR = path.join(os.homedir(), '.agentlytics');
 const CACHE_DB = path.join(CACHE_DIR, 'cache.db');
-const SCHEMA_VERSION = 6; // bump this when schema changes to auto-revalidate
+const SCHEMA_VERSION = 7; // bump this when schema changes to auto-revalidate
 
 /**
  * Normalize a folder path for consistent storage/lookup.
@@ -154,6 +154,9 @@ function initDb() {
     CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id);
     CREATE INDEX IF NOT EXISTS idx_tool_calls_name ON tool_calls(tool_name);
     CREATE INDEX IF NOT EXISTS idx_tool_calls_chat ON tool_calls(chat_id);
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS fts_messages
+      USING fts5(chat_id UNINDEXED, content, tokenize='trigram');
   `);
 
   // Store schema version so future runs can detect mismatches
@@ -222,10 +225,13 @@ function analyzeAndStore(chat) {
 
   const delMsgs = db.prepare('DELETE FROM messages WHERE chat_id = ?');
   const delTc = db.prepare('DELETE FROM tool_calls WHERE chat_id = ?');
+  const delFts = db.prepare('DELETE FROM fts_messages WHERE chat_id = ?');
   delMsgs.run(chat.composerId);
   delTc.run(chat.composerId);
+  delFts.run(chat.composerId);
 
   const ins = insertMsg();
+  const insFts = db.prepare('INSERT INTO fts_messages (chat_id, content) VALUES (?, ?)');
   const updBubbleCount = updateChatBubbleCount();
   const insTc = db.prepare('INSERT INTO tool_calls (chat_id, tool_name, args_json, source, folder, timestamp) VALUES (?, ?, ?, ?, ?, ?)');
   const chatTs = chat.lastUpdatedAt || chat.createdAt || null;
@@ -272,6 +278,10 @@ function analyzeAndStore(chat) {
     // Store message (truncate very long content for storage)
     const storedContent = text.length > 50000 ? text.substring(0, 50000) : text;
     ins.run(chat.composerId, seq++, msg.role, storedContent, msg._model || null, msg._inputTokens || null, msg._outputTokens || null, msg._cacheRead || null, msg._cacheWrite || null);
+    // Index user and assistant messages in FTS (skip system/tool for noise reduction)
+    if ((msg.role === 'user' || msg.role === 'assistant') && text.trim().length > 0) {
+      try { insFts.run(chat.composerId, storedContent); } catch { }
+    }
   }
 
   updBubbleCount.run(messages.length, chat.composerId);
@@ -373,13 +383,19 @@ function hiddenFolderFilter(opts, colName = 'folder') {
 }
 
 function getCachedChats(opts = {}) {
+  const useFts = opts.search && opts.search.trim().length > 0;
   let sql = `SELECT c.*,
+    (COALESCE(c.last_updated_at, 0) - COALESCE(c.created_at, 0)) AS duration_ms,
     cs.models AS _models,
     cs.total_input_tokens AS _inTok, cs.total_output_tokens AS _outTok,
     cs.total_cache_read AS _cacheR, cs.total_cache_write AS _cacheW,
     cs.total_user_chars AS _uChars, cs.total_assistant_chars AS _aChars
-    FROM chats c LEFT JOIN chat_stats cs ON cs.chat_id = c.id WHERE 1=1`;
-  const params = [];
+    FROM chats c LEFT JOIN chat_stats cs ON cs.chat_id = c.id`;
+  if (useFts) {
+    sql += ` JOIN (SELECT DISTINCT chat_id FROM fts_messages WHERE content MATCH ?) fm ON fm.chat_id = c.id`;
+  }
+  sql += ' WHERE 1=1';
+  const params = useFts ? [`"${opts.search.replace(/"/g, '""')}"*`] : [];
   const hf = hiddenFolderFilter(opts, 'c.folder');
   if (hf.sql) { sql += hf.sql; params.push(...hf.params); }
   if (opts.editor) { sql += ' AND c.source LIKE ?'; params.push(`%${opts.editor}%`); }
@@ -414,15 +430,18 @@ function getCachedChats(opts = {}) {
 }
 
 function countCachedChats(opts = {}) {
-  let sql = 'SELECT COUNT(*) as cnt FROM chats WHERE 1=1';
-  const params = [];
-  const hf = hiddenFolderFilter(opts);
+  const useFts = opts.search && opts.search.trim().length > 0;
+  let sql = useFts
+    ? 'SELECT COUNT(DISTINCT c.id) as cnt FROM chats c JOIN (SELECT DISTINCT chat_id FROM fts_messages WHERE content MATCH ?) fm ON fm.chat_id = c.id WHERE 1=1'
+    : 'SELECT COUNT(*) as cnt FROM chats c WHERE 1=1';
+  const params = useFts ? [`"${opts.search.replace(/"/g, '""')}"*`] : [];
+  const hf = hiddenFolderFilter(opts, 'c.folder');
   if (hf.sql) { sql += hf.sql; params.push(...hf.params); }
-  if (opts.editor) { sql += ' AND source LIKE ?'; params.push(`%${opts.editor}%`); }
-  if (opts.folder) { sql += ' AND folder LIKE ?'; params.push(`%${opts.folder}%`); }
-  if (opts.named !== false) { sql += ' AND (name IS NOT NULL OR bubble_count > 0)'; }
-  if (opts.dateFrom) { sql += ' AND COALESCE(last_updated_at, created_at) >= ?'; params.push(opts.dateFrom); }
-  if (opts.dateTo) { sql += ' AND COALESCE(last_updated_at, created_at) <= ?'; params.push(opts.dateTo); }
+  if (opts.editor) { sql += ' AND c.source LIKE ?'; params.push(`%${opts.editor}%`); }
+  if (opts.folder) { sql += ' AND c.folder LIKE ?'; params.push(`%${opts.folder}%`); }
+  if (opts.named !== false) { sql += ' AND (c.name IS NOT NULL OR c.bubble_count > 0)'; }
+  if (opts.dateFrom) { sql += ' AND COALESCE(c.last_updated_at, c.created_at) >= ?'; params.push(opts.dateFrom); }
+  if (opts.dateTo) { sql += ' AND COALESCE(c.last_updated_at, c.created_at) <= ?'; params.push(opts.dateTo); }
   return db.prepare(sql).get(params).cnt;
 }
 

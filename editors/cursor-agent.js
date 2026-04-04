@@ -199,4 +199,14 @@ function getMCPServers() {
   return [];
 }
 
-module.exports = { name, labels, getChats, getMessages, getMCPServers };
+function getArtifacts(folder) {
+  const { scanArtifacts } = require('./base');
+  return scanArtifacts(folder, {
+    editor: 'cursor-agent',
+    label: 'Cursor Agent',
+    files: ['.cursorrules', 'AGENTS.md'],
+    dirs: ['.cursor/rules', '.cursor/plans'],
+  });
+}
+
+module.exports = { name, labels, getChats, getMessages, getMCPServers, getArtifacts };

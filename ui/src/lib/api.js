@@ -63,6 +63,7 @@ export async function fetchChats(params = {}) {
   const q = new URLSearchParams();
   if (params.editor) q.set('editor', params.editor);
   if (params.folder) q.set('folder', params.folder);
+  if (params.search) q.set('search', params.search);
   if (params.limit) q.set('limit', params.limit);
   if (params.offset) q.set('offset', params.offset);
   if (params.named === false) q.set('named', 'false');
@@ -201,6 +202,23 @@ export async function fetchToolCalls(name, opts = {}) {
   if (opts.folder) q.set('folder', opts.folder);
   const res = await fetch(`${BASE}/api/tool-calls?${q}`);
   return res.json();
+}
+
+export function exportSessionsCsv(params = {}) {
+  const q = new URLSearchParams();
+  if (params.editor) q.set('editor', params.editor);
+  if (params.search) q.set('search', params.search);
+  if (params.dateFrom) q.set('dateFrom', params.dateFrom);
+  if (params.dateTo) q.set('dateTo', params.dateTo);
+  window.open(`${BASE}/api/export/sessions.csv?${q}`);
+}
+
+export function exportCostsCsv(params = {}) {
+  const q = new URLSearchParams();
+  if (params.editor) q.set('editor', params.editor);
+  if (params.dateFrom) q.set('dateFrom', params.dateFrom);
+  if (params.dateTo) q.set('dateTo', params.dateTo);
+  window.open(`${BASE}/api/export/costs.csv?${q}`);
 }
 
 export async function fetchCheckAi(folder) {

@@ -29,6 +29,21 @@ export default function Settings() {
 
   const hiddenProjects = config.hiddenProjects || []
   const disabledEditors = config.disabledEditors || []
+  const pricingFreshness = config.pricingFreshness || {}
+
+  const hideAllProjects = async () => {
+    setSaving(true)
+    const newConfig = await updateConfig({ hiddenProjects: projects.map(p => p.folder) })
+    setConfig(newConfig)
+    setSaving(false)
+  }
+
+  const showAllProjects = async () => {
+    setSaving(true)
+    const newConfig = await updateConfig({ hiddenProjects: [] })
+    setConfig(newConfig)
+    setSaving(false)
+  }
 
   const toggleEditor = async (editorName) => {
     setSaving(true)
@@ -99,6 +114,16 @@ export default function Settings() {
         </div>
       </div>
 
+      {pricingFreshness.stale && (
+        <div className="flex items-start gap-2 px-3 py-2 text-[11px] rounded" style={{ background: 'rgba(245,158,11,0.06)', border: '1px solid rgba(245,158,11,0.2)', color: '#f59e0b' }}>
+          <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+          <span>
+            Pricing data is <strong>{pricingFreshness.staleDays} days old</strong> (last verified {pricingFreshness.lastVerified}).
+            Run <code className="font-mono px-1" style={{ background: 'rgba(245,158,11,0.1)' }}>npx agentlytics sync-pricing --write</code> to update.
+          </span>
+        </div>
+      )}
+
       <div className="card overflow-hidden">
         <div className="px-3 py-2 flex items-center justify-between" style={{ borderBottom: '1px solid var(--c-border)' }}>
           <SectionTitle>
@@ -110,6 +135,26 @@ export default function Settings() {
               <span className="text-[10px] px-1.5 py-0.5" style={{ background: 'rgba(239,68,68,0.08)', color: '#ef4444', border: '1px solid rgba(239,68,68,0.15)' }}>
                 {hiddenProjects.length} hidden
               </span>
+            )}
+            <button
+              onClick={hideAllProjects}
+              disabled={saving || hiddenProjects.length === projects.length}
+              className="text-[10px] px-2 py-0.5 transition"
+              style={{ color: 'var(--c-text3)', border: '1px solid var(--c-border)' }}
+              title="Hide all projects"
+            >
+              Hide all
+            </button>
+            {hiddenProjects.length > 0 && (
+              <button
+                onClick={showAllProjects}
+                disabled={saving}
+                className="text-[10px] px-2 py-0.5 transition"
+                style={{ color: 'var(--c-accent)', border: '1px solid var(--c-border)' }}
+                title="Show all projects"
+              >
+                Show all
+              </button>
             )}
             <div className="relative">
               <Search size={11} className="absolute left-2 top-1/2 -translate-y-1/2" style={{ color: 'var(--c-text3)' }} />
