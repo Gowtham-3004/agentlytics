@@ -289,7 +289,7 @@ function analyzeAndStore(chat) {
 function scanAll(onProgress, opts = {}) {
   const force = opts.force || false;
   if (force || opts.resetCaches) resetCaches();
-  const chats = opts.chats || getAllChats();
+  const chats = opts.chats || getAllChats({ disabledEditors: opts.disabledEditors || [] });
   const total = chats.length;
   let scanned = 0;
   let analyzed = 0;
@@ -774,7 +774,7 @@ function safeParseJson(s) {
  * Required for SSE streaming so progress events actually flush to the client.
  */
 async function scanAllAsync(onProgress, opts = {}) {
-  const chats = opts.chats || getAllChats();
+  const chats = opts.chats || getAllChats({ disabledEditors: opts.disabledEditors || [] });
   const total = chats.length;
   let scanned = 0;
   let analyzed = 0;
@@ -842,14 +842,14 @@ async function scanAllAsync(onProgress, opts = {}) {
   return { total, analyzed, skipped };
 }
 
-async function resetAndRescanAsync(onProgress) {
+async function resetAndRescanAsync(onProgress, opts = {}) {
   if (db) db.close();
   if (fs.existsSync(CACHE_DB)) fs.unlinkSync(CACHE_DB);
   for (const suffix of ['-wal', '-shm']) {
     if (fs.existsSync(CACHE_DB + suffix)) fs.unlinkSync(CACHE_DB + suffix);
   }
   initDb();
-  return scanAllAsync(onProgress);
+  return scanAllAsync(onProgress, opts);
 }
 
 function getCachedDashboardStats(opts = {}) {

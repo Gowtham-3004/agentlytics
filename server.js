@@ -308,9 +308,10 @@ app.get('/api/refetch', async (req, res) => {
     'Connection': 'keep-alive',
   });
   try {
+    const cfg = readConfig();
     const result = await cache.resetAndRescanAsync((progress) => {
       res.write(`data: ${JSON.stringify(progress)}\n\n`);
-    });
+    }, { disabledEditors: cfg.disabledEditors || [] });
     res.write(`data: ${JSON.stringify({ done: true, total: result.total, analyzed: result.analyzed })}\n\n`);
   } catch (err) {
     res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`);
