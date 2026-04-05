@@ -10,6 +10,8 @@
     "index.js",
     "cache.js",
     "server.js",
+    "logger.js",
+    "validation.js",
     "share-image.js",
     "relay-server.js",
     "relay-client.js",
@@ -30,7 +32,13 @@
   "scripts": {
     "start": "node index.js",
     "build": "cd ui && npm install && npm run build",
-    "dev": "cd ui && npm run dev"
+    "dev": "cd ui && npm run dev",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "lint": "eslint . --ext .js --ignore-pattern ui/ --ignore-pattern public/ --ignore-pattern node_modules/",
+    "lint:fix": "eslint . --ext .js --fix --ignore-pattern ui/ --ignore-pattern public/ --ignore-pattern node_modules/",
+    "typecheck": "tsc --noEmit --project jsconfig.json"
   },
   "keywords": [
     "cursor",
@@ -60,7 +68,19 @@
     "better-sqlite3": "^12.6.2",
     "chalk": "^4.1.2",
     "express": "^4.22.1",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^8.0.0",
     "log-update": "^4.0.0",
-    "open": "^8.4.2"
+    "open": "^8.4.2",
+    "pino": "^9.6.0",
+    "pino-http": "^10.4.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@vitest/coverage-v8": "^3.1.0",
+    "eslint": "^9.22.0",
+    "pino-pretty": "^13.0.0",
+    "supertest": "^7.0.0",
+    "vitest": "^3.1.0"
   }
 }

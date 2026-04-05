@@ -1,0 +1,16 @@
+node_modules/
+ui/node_modules/
+ui/dist/
+.git/
+.github/
+tests/
+coverage/
+*.log
+*.md
+!README.md
+.env
+.env.*
+mod.ts
+deno.json
+docs/
+misc/

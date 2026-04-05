@@ -1,12 +1,78 @@
+'use strict';
+
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+const pinoHttp = require('pino-http');
 const cache = require('./cache');
+const logger = require('./logger');
 const { generateShareSvg } = require('./share-image');
+const {
+  validateQuery,
+  validateBody,
+  chatsQuerySchema,
+  dateEditorSchema,
+  toolCallsQuerySchema,
+  deepAnalyticsQuerySchema,
+  costsQuerySchema,
+  checkAiQuerySchema,
+  artifactContentQuerySchema,
+  shareImageQuerySchema,
+  exportQuerySchema,
+} = require('./validation');
+const { version } = require('./package.json');
 
 const app = express();
-app.use(express.json());
+
+// ============================================================
+// Security & observability middleware
+// ============================================================
+
+// Security headers (X-Content-Type-Options, X-Frame-Options, etc.)
+// Disable contentSecurityPolicy for the local SPA — it uses inline scripts via Vite
+app.use(helmet({ contentSecurityPolicy: false }));
+
+// Structured HTTP request logging
+app.use(pinoHttp({
+  logger,
+  // Don't log health check polls at info level — they're noisy
+  customLogLevel(req, res, err) {
+    if (res.statusCode >= 500 || err) return 'error';
+    if (req.url === '/api/health') return 'trace';
+    return 'info';
+  },
+  serializers: {
+    req(req) { return { method: req.method, url: req.url, remoteAddress: req.remoteAddress }; },
+    res(res) { return { statusCode: res.statusCode }; },
+  },
+}));
+
+// General API rate limiter — 300 requests/min per IP
+const apiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many requests', code: 'RATE_LIMITED' },
+});
+app.use('/api/', apiLimiter);
+
+// CORS — allow only localhost origins (the embedded UI and dev server)
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (!origin || /^https?:\/\/localhost(:\d+)?$/.test(origin)) {
+    if (origin) res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
+app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 // ============================================================
@@ -15,22 +81,32 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 const CONFIG_PATH = path.join(os.homedir(), '.agentlytics', 'config.json');
 
+/**
+ * @returns {Record<string, any>}
+ */
 function readConfig() {
   try { return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8')); } catch { return {}; }
 }
 
+/**
+ * @param {Record<string, any>} config
+ */
 function writeConfig(config) {
   const dir = path.dirname(CONFIG_PATH);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
 }
 
+/** @returns {string[]} */
 function getHiddenFolders() {
   return readConfig().hiddenProjects || [];
 }
 
 // Pricing freshness check
 const PRICING_PATH = path.join(__dirname, 'pricing.json');
+/**
+ * @returns {{ stale: boolean, staleDays?: number, lastVerified?: string }}
+ */
 function getPricingFreshness() {
   try {
     const { _meta } = JSON.parse(fs.readFileSync(PRICING_PATH, 'utf-8'));
@@ -43,7 +119,12 @@ function getPricingFreshness() {
   } catch { return { stale: false }; }
 }
 
-// Simple CSV builder
+/**
+ * Build a simple CSV string from an array of row objects.
+ * @param {Record<string, any>[]} rows
+ * @param {string[]} keys
+ * @returns {string}
+ */
 function toCsv(rows, keys) {
   const header = keys.join(',');
   const lines = rows.map(r => keys.map(k => JSON.stringify(r[k] ?? '')).join(','));
@@ -51,10 +132,38 @@ function toCsv(rows, keys) {
 }
 
 // ============================================================
-// API endpoints — all reads from SQLite cache
+// API versioning helper
 // ============================================================
 
+/**
+ * Register a route on both the unversioned (/api/*) and versioned (/api/v1/*) paths.
+ * Unversioned routes carry a deprecation hint header pointing clients to /api/v1/*.
+ *
+ * @param {'get'|'post'|'put'|'delete'} method
+ * @param {string} subPath  — path segment after /api, e.g. '/chats'
+ * @param {...import('express').RequestHandler} handlers
+ */
+function apiRoute(method, subPath, ...handlers) {
+  // Versioned route (canonical, no deprecation header)
+  app[method](`/api/v1${subPath}`, ...handlers);
+
+  // Unversioned route (backward-compat, adds deprecation hint)
+  app[method](`/api${subPath}`, (req, res, next) => {
+    res.setHeader('X-API-Version', '1');
+    res.setHeader('Deprecation', 'true');
+    res.setHeader('Link', `</api/v1${subPath}>; rel="successor-version"`);
+    next();
+  }, ...handlers);
+}
+
+// ============================================================
 // Helper: parse date query params into Unix ms timestamps
+// ============================================================
+
+/**
+ * @param {Record<string, string>} query
+ * @returns {{ dateFrom?: number|null, dateTo?: number|null }}
+ */
 function parseDateOpts(query) {
   const opts = {};
   if (query.dateFrom) opts.dateFrom = parseInt(query.dateFrom) || null;
@@ -62,42 +171,83 @@ function parseDateOpts(query) {
   return opts;
 }
 
-app.get('/api/ping', (req, res) => {
-  res.json({ app: 'agentlytics', pid: process.pid });
+// ============================================================
+// Health & meta endpoints (no versioning on health)
+// ============================================================
+
+/**
+ * GET /api/health
+ * Returns service health status. Safe to call without auth.
+ */
+app.get('/api/health', (req, res) => {
+  let dbStatus = 'ok';
+  try {
+    const db = cache.getDb();
+    if (!db) {
+      dbStatus = 'not_initialized';
+    } else {
+      db.prepare('SELECT 1').get();
+    }
+  } catch (err) {
+    dbStatus = 'error';
+    logger.warn({ err }, 'Health check: DB error');
+  }
+
+  const status = dbStatus === 'ok' ? 'ok' : 'degraded';
+  res.status(status === 'ok' ? 200 : 503).json({
+    status,
+    version,
+    uptime: Math.floor(process.uptime()),
+    db: dbStatus,
+    timestamp: new Date().toISOString(),
+  });
 });
 
-app.get('/api/mode', (req, res) => {
+apiRoute('get', '/ping', (req, res) => {
+  res.json({ app: 'agentlytics', pid: process.pid, version });
+});
+
+apiRoute('get', '/mode', (req, res) => {
   res.json({ mode: 'local' });
 });
 
-app.get('/api/overview', (req, res) => {
+// ============================================================
+// Analytics endpoints
+// ============================================================
+
+apiRoute('get', '/overview', validateQuery(dateEditorSchema), (req, res) => {
   try {
-    const opts = { editor: req.query.editor || null, ...parseDateOpts(req.query), hiddenFolders: getHiddenFolders() };
+    const q = req.validatedQuery || req.query;
+    const opts = { editor: q.editor || null, ...parseDateOpts(q), hiddenFolders: getHiddenFolders() };
     res.json(cache.getCachedOverview(opts));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err, url: req.url }, 'overview error');
+    res.status(500).json({ error: 'Failed to fetch overview', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/daily-activity', (req, res) => {
+apiRoute('get', '/daily-activity', validateQuery(dateEditorSchema), (req, res) => {
   try {
-    const opts = { editor: req.query.editor || null, ...parseDateOpts(req.query), hiddenFolders: getHiddenFolders() };
+    const q = req.validatedQuery || req.query;
+    const opts = { editor: q.editor || null, ...parseDateOpts(q), hiddenFolders: getHiddenFolders() };
     res.json(cache.getCachedDailyActivity(opts));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err, url: req.url }, 'daily-activity error');
+    res.status(500).json({ error: 'Failed to fetch daily activity', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/chats', (req, res) => {
+apiRoute('get', '/chats', validateQuery(chatsQuerySchema), (req, res) => {
   try {
+    const q = req.validatedQuery || req.query;
     const opts = {
-      editor: req.query.editor || null,
-      folder: req.query.folder || null,
-      search: req.query.search || null,
-      named: req.query.named !== 'false',
-      limit: req.query.limit ? parseInt(req.query.limit) : 200,
-      offset: req.query.offset ? parseInt(req.query.offset) : 0,
-      ...parseDateOpts(req.query),
+      editor: q.editor || null,
+      folder: q.folder || null,
+      search: q.search || null,
+      named: q.named !== 'false',
+      limit: q.limit ? parseInt(q.limit) : 200,
+      offset: q.offset ? parseInt(q.offset) : 0,
+      ...parseDateOpts(q),
       hiddenFolders: getHiddenFolders(),
     };
     const total = cache.countCachedChats(opts);
@@ -120,30 +270,31 @@ app.get('/api/chats', (req, res) => {
       })),
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err, url: req.url }, 'chats error');
+    res.status(500).json({ error: 'Failed to fetch chats', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/chats/:id', (req, res) => {
+apiRoute('get', '/chats/:id', (req, res) => {
   try {
     const result = cache.getCachedChat(req.params.id);
-    if (!result) return res.status(404).json({ error: 'Chat not found' });
+    if (!result) return res.status(404).json({ error: 'Chat not found', code: 'NOT_FOUND' });
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err, chatId: req.params.id }, 'chats/:id error');
+    res.status(500).json({ error: 'Failed to fetch chat', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/chats/:id/markdown', (req, res) => {
+apiRoute('get', '/chats/:id/markdown', (req, res) => {
   try {
     const result = cache.getCachedChat(req.params.id);
-    if (!result) return res.status(404).json({ error: 'Chat not found' });
+    if (!result) return res.status(404).json({ error: 'Chat not found', code: 'NOT_FOUND' });
 
     const lines = [];
     const title = result.name || 'Untitled Session';
     lines.push(`# ${title}\n`);
 
-    // Metadata
     const meta = [];
     if (result.source) meta.push(`**Editor:** ${result.source}`);
     if (result.mode) meta.push(`**Mode:** ${result.mode}`);
@@ -161,7 +312,6 @@ app.get('/api/chats/:id/markdown', (req, res) => {
 
     lines.push('---\n');
 
-    // Messages
     for (const msg of result.messages) {
       const label = msg.role === 'user' ? '## User' : msg.role === 'assistant' ? '## Assistant' : `## ${msg.role.charAt(0).toUpperCase() + msg.role.slice(1)}`;
       const modelTag = msg.model ? ` *(${msg.model})*` : '';
@@ -175,109 +325,119 @@ app.get('/api/chats/:id/markdown', (req, res) => {
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.send(md);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err, chatId: req.params.id }, 'chats/:id/markdown error');
+    res.status(500).json({ error: 'Failed to generate markdown', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/projects', (req, res) => {
+apiRoute('get', '/projects', validateQuery(dateEditorSchema), (req, res) => {
   try {
-    res.json(cache.getCachedProjects({ ...parseDateOpts(req.query), hiddenFolders: getHiddenFolders() }));
+    const q = req.validatedQuery || req.query;
+    res.json(cache.getCachedProjects({ ...parseDateOpts(q), hiddenFolders: getHiddenFolders() }));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err, url: req.url }, 'projects error');
+    res.status(500).json({ error: 'Failed to fetch projects', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/deep-analytics', (req, res) => {
+apiRoute('get', '/deep-analytics', validateQuery(deepAnalyticsQuerySchema), (req, res) => {
   try {
+    const q = req.validatedQuery || req.query;
     const opts = {
-      editor: req.query.editor || null,
-      folder: req.query.folder || null,
-      limit: Math.min(parseInt(req.query.limit) || 500, 5000),
-      ...parseDateOpts(req.query),
+      editor: q.editor || null,
+      folder: q.folder || null,
+      limit: Math.min(parseInt(q.limit) || 500, 5000),
+      ...parseDateOpts(q),
       hiddenFolders: getHiddenFolders(),
     };
     res.json(cache.getCachedDeepAnalytics(opts));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err, url: req.url }, 'deep-analytics error');
+    res.status(500).json({ error: 'Failed to fetch deep analytics', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/dashboard-stats', (req, res) => {
+apiRoute('get', '/dashboard-stats', validateQuery(dateEditorSchema), (req, res) => {
   try {
-    const opts = { editor: req.query.editor || null, ...parseDateOpts(req.query), hiddenFolders: getHiddenFolders() };
+    const q = req.validatedQuery || req.query;
+    const opts = { editor: q.editor || null, ...parseDateOpts(q), hiddenFolders: getHiddenFolders() };
     res.json(cache.getCachedDashboardStats(opts));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err, url: req.url }, 'dashboard-stats error');
+    res.status(500).json({ error: 'Failed to fetch dashboard stats', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/cost-analytics', (req, res) => {
+apiRoute('get', '/cost-analytics', validateQuery(dateEditorSchema), (req, res) => {
   try {
-    const opts = {
-      editor: req.query.editor || null,
-      ...parseDateOpts(req.query),
-      hiddenFolders: getHiddenFolders(),
-    };
+    const q = req.validatedQuery || req.query;
+    const opts = { editor: q.editor || null, ...parseDateOpts(q), hiddenFolders: getHiddenFolders() };
     res.json(cache.getCostAnalytics(opts));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err, url: req.url }, 'cost-analytics error');
+    res.status(500).json({ error: 'Failed to fetch cost analytics', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/costs', (req, res) => {
+apiRoute('get', '/costs', validateQuery(costsQuerySchema), (req, res) => {
   try {
+    const q = req.validatedQuery || req.query;
     const opts = {
-      editor: req.query.editor || null,
-      folder: req.query.folder || null,
-      chatId: req.query.chatId || null,
-      ...parseDateOpts(req.query),
+      editor: q.editor || null,
+      folder: q.folder || null,
+      chatId: q.chatId || null,
+      ...parseDateOpts(q),
       hiddenFolders: getHiddenFolders(),
     };
     res.json(cache.getCostBreakdown(opts));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err, url: req.url }, 'costs error');
+    res.status(500).json({ error: 'Failed to fetch costs', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/tool-calls', (req, res) => {
+apiRoute('get', '/tool-calls', validateQuery(toolCallsQuerySchema), (req, res) => {
   try {
-    const name = req.query.name;
-    if (!name) return res.status(400).json({ error: 'name query param required' });
+    const q = req.validatedQuery || req.query;
     const opts = {
-      limit: Math.min(parseInt(req.query.limit) || 200, 1000),
-      folder: req.query.folder || null,
+      limit: Math.min(parseInt(q.limit) || 200, 1000),
+      folder: q.folder || null,
     };
-    res.json(cache.getCachedToolCalls(name, opts));
+    res.json(cache.getCachedToolCalls(q.name, opts));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err, url: req.url }, 'tool-calls error');
+    res.status(500).json({ error: 'Failed to fetch tool calls', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.post('/api/query', (req, res) => {
+apiRoute('post', '/query', (req, res) => {
   try {
     const { sql } = req.body;
-    if (!sql || typeof sql !== 'string') return res.status(400).json({ error: 'sql string required' });
+    if (!sql || typeof sql !== 'string') {
+      return res.status(400).json({ error: 'sql string required', code: 'VALIDATION_ERROR' });
+    }
     // Only allow SELECT / PRAGMA / EXPLAIN / WITH statements
     const trimmed = sql.trim().replace(/^--.*$/gm, '').trim();
     const first = trimmed.split(/\s+/)[0].toUpperCase();
     if (!['SELECT', 'PRAGMA', 'EXPLAIN', 'WITH'].includes(first)) {
-      return res.status(403).json({ error: 'Only SELECT queries are allowed' });
+      return res.status(403).json({ error: 'Only SELECT queries are allowed', code: 'FORBIDDEN' });
     }
     const db = cache.getDb();
-    if (!db) return res.status(500).json({ error: 'Database not initialized' });
+    if (!db) return res.status(500).json({ error: 'Database not initialized', code: 'INTERNAL_ERROR' });
     const stmt = db.prepare(sql);
     const rows = stmt.all();
     const columns = rows.length > 0 ? Object.keys(rows[0]) : [];
     res.json({ columns, rows, count: rows.length });
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    logger.error({ err }, 'query error');
+    res.status(400).json({ error: err.message, code: 'QUERY_ERROR' });
   }
 });
 
-app.get('/api/schema', (req, res) => {
+apiRoute('get', '/schema', (req, res) => {
   try {
     const db = cache.getDb();
-    if (!db) return res.status(500).json({ error: 'Database not initialized' });
+    if (!db) return res.status(500).json({ error: 'Database not initialized', code: 'INTERNAL_ERROR' });
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all();
     const schema = {};
     for (const { name } of tables) {
@@ -285,46 +445,49 @@ app.get('/api/schema', (req, res) => {
     }
     res.json({ tables: tables.map(t => t.name), schema });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err }, 'schema error');
+    res.status(500).json({ error: 'Failed to fetch schema', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/share-image', (req, res) => {
+apiRoute('get', '/share-image', validateQuery(shareImageQuerySchema), (req, res) => {
   try {
+    const q = req.validatedQuery || req.query;
     const filterOpts = { hiddenFolders: getHiddenFolders() };
-    if (req.query.folder) filterOpts.folder = req.query.folder;
+    if (q.folder) filterOpts.folder = q.folder;
     const overview = cache.getCachedOverview(filterOpts);
     const stats = cache.getCachedDashboardStats(filterOpts);
     const costs = cache.getCostAnalytics(filterOpts);
     const opts = {};
-    if (req.query.showEditors !== undefined) opts.showEditors = req.query.showEditors !== 'false';
-    if (req.query.showModels !== undefined) opts.showModels = req.query.showModels !== 'false';
-    if (req.query.showCosts !== undefined) opts.showCosts = req.query.showCosts !== 'false';
-    if (req.query.showTokens !== undefined) opts.showTokens = req.query.showTokens !== 'false';
-    if (req.query.showHours !== undefined) opts.showHours = req.query.showHours !== 'false';
-    if (req.query.username) opts.username = req.query.username;
-    if (req.query.theme) opts.theme = req.query.theme;
-    if (req.query.folder) opts.folder = req.query.folder;
+    if (q.showEditors !== undefined) opts.showEditors = q.showEditors !== 'false';
+    if (q.showModels !== undefined) opts.showModels = q.showModels !== 'false';
+    if (q.showCosts !== undefined) opts.showCosts = q.showCosts !== 'false';
+    if (q.showTokens !== undefined) opts.showTokens = q.showTokens !== 'false';
+    if (q.showHours !== undefined) opts.showHours = q.showHours !== 'false';
+    if (q.username) opts.username = q.username;
+    if (q.theme) opts.theme = q.theme;
+    if (q.folder) opts.folder = q.folder;
     const svg = generateShareSvg(overview, stats, costs, opts);
     res.setHeader('Content-Type', 'image/svg+xml');
     res.send(svg);
   } catch (err) {
-    console.error('Share image error:', err);
-    res.status(500).json({ error: err.message, stack: err.stack });
+    logger.error({ err }, 'share-image error');
+    res.status(500).json({ error: 'Failed to generate share image', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/usage', async (req, res) => {
+apiRoute('get', '/usage', async (req, res) => {
   try {
     const { getAllUsage } = require('./editors');
     const usage = await getAllUsage();
     res.json(usage);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err }, 'usage error');
+    res.status(500).json({ error: 'Failed to fetch usage', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/refetch', async (req, res) => {
+apiRoute('get', '/refetch', async (req, res) => {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
@@ -337,6 +500,7 @@ app.get('/api/refetch', async (req, res) => {
     }, { disabledEditors: cfg.disabledEditors || [] });
     res.write(`data: ${JSON.stringify({ done: true, total: result.total, analyzed: result.analyzed })}\n\n`);
   } catch (err) {
+    logger.error({ err }, 'refetch error');
     res.write(`data: ${JSON.stringify({ error: err.message })}\n\n`);
   }
   res.end();
@@ -346,20 +510,34 @@ app.get('/api/refetch', async (req, res) => {
 // Config endpoints
 // ============================================================
 
-app.get('/api/config', (req, res) => {
+apiRoute('get', '/config', (req, res) => {
   res.json({ ...readConfig(), pricingFreshness: getPricingFreshness() });
 });
 
-app.get('/api/export/sessions.csv', (req, res) => {
+apiRoute('put', '/config', (req, res) => {
   try {
+    const config = readConfig();
+    Object.assign(config, req.body);
+    writeConfig(config);
+    logger.info({ keys: Object.keys(req.body) }, 'config updated');
+    res.json(config);
+  } catch (err) {
+    logger.error({ err }, 'config update error');
+    res.status(500).json({ error: 'Failed to update config', code: 'INTERNAL_ERROR' });
+  }
+});
+
+apiRoute('get', '/export/sessions.csv', validateQuery(exportQuerySchema), (req, res) => {
+  try {
+    const q = req.validatedQuery || req.query;
     const opts = {
-      editor: req.query.editor || null,
-      folder: req.query.folder || null,
-      search: req.query.search || null,
-      named: req.query.named !== 'false',
+      editor: q.editor || null,
+      folder: q.folder || null,
+      search: q.search || null,
+      named: q.named !== 'false',
       limit: 10000,
       offset: 0,
-      ...parseDateOpts(req.query),
+      ...parseDateOpts(q),
       hiddenFolders: getHiddenFolders(),
     };
     const rows = cache.getCachedChats(opts).map(c => ({
@@ -380,17 +558,15 @@ app.get('/api/export/sessions.csv', (req, res) => {
     res.setHeader('Content-Disposition', 'attachment; filename="sessions.csv"');
     res.send(csv);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err }, 'export/sessions.csv error');
+    res.status(500).json({ error: 'Failed to export sessions', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/export/costs.csv', (req, res) => {
+apiRoute('get', '/export/costs.csv', validateQuery(dateEditorSchema), (req, res) => {
   try {
-    const opts = {
-      editor: req.query.editor || null,
-      ...parseDateOpts(req.query),
-      hiddenFolders: getHiddenFolders(),
-    };
+    const q = req.validatedQuery || req.query;
+    const opts = { editor: q.editor || null, ...parseDateOpts(q), hiddenFolders: getHiddenFolders() };
     const data = cache.getCostAnalytics(opts);
     const rows = (data.byModel || []).map(m => ({
       model: m.model,
@@ -403,34 +579,22 @@ app.get('/api/export/costs.csv', (req, res) => {
     res.setHeader('Content-Disposition', 'attachment; filename="costs.csv"');
     res.send(csv);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err }, 'export/costs.csv error');
+    res.status(500).json({ error: 'Failed to export costs', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.put('/api/config', (req, res) => {
-  try {
-    const config = readConfig();
-    Object.assign(config, req.body);
-    writeConfig(config);
-    res.json(config);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/api/check-ai', async (req, res) => {
-  const folder = req.query.folder;
-  if (!folder) return res.status(400).json({ error: 'folder query param required' });
+apiRoute('get', '/check-ai', validateQuery(checkAiQuerySchema), async (req, res) => {
+  const q = req.validatedQuery || req.query;
   try {
     const { execFile } = require('child_process');
     const isWindows = process.platform === 'win32';
-    // On Windows, use npx.cmd with shell; on Unix, use npx directly
     const cmd = isWindows ? 'npx.cmd' : 'npx';
     const result = await new Promise((resolve, reject) => {
-      execFile(cmd, ['-y', 'check-ai', '--json', folder], {
+      execFile(cmd, ['-y', 'check-ai', '--json', q.folder], {
         timeout: 60000,
         maxBuffer: 1024 * 1024,
-        shell: isWindows
+        shell: isWindows,
       }, (err, stdout) => {
         try {
           const json = JSON.parse(stdout);
@@ -442,15 +606,16 @@ app.get('/api/check-ai', async (req, res) => {
     });
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err, folder: q.folder }, 'check-ai error');
+    res.status(500).json({ error: err.message, code: 'INTERNAL_ERROR' });
   }
 });
 
 // ============================================================
-// Artifacts — delegates to editors/index.js getAllArtifacts
+// Artifacts
 // ============================================================
 
-app.get('/api/artifacts', (req, res) => {
+apiRoute('get', '/artifacts', (req, res) => {
   try {
     const { getAllArtifacts } = require('./editors');
     const projects = cache.getCachedProjects({ hiddenFolders: getHiddenFolders() });
@@ -463,7 +628,6 @@ app.get('/api/artifacts', (req, res) => {
       const artifacts = getAllArtifacts(folder);
       if (artifacts.length === 0) continue;
 
-      // Group by editor
       const byEditor = {};
       for (const a of artifacts) {
         if (!byEditor[a.editor]) byEditor[a.editor] = { editor: a.editor, label: a.editorLabel, files: [] };
@@ -478,18 +642,18 @@ app.get('/api/artifacts', (req, res) => {
       });
     }
 
-    // Sort by total artifacts descending
     result.sort((a, b) => b.totalArtifacts - a.totalArtifacts);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err }, 'artifacts error');
+    res.status(500).json({ error: 'Failed to fetch artifacts', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/artifact-content', (req, res) => {
+apiRoute('get', '/artifact-content', validateQuery(artifactContentQuerySchema), (req, res) => {
   try {
-    const filePath = req.query.path;
-    if (!filePath) return res.status(400).json({ error: 'path query param required' });
+    const q = req.validatedQuery || req.query;
+    const filePath = q.path;
 
     // Security: validate file exists in known artifact results for at least one project
     const { getAllArtifacts } = require('./editors');
@@ -500,24 +664,24 @@ app.get('/api/artifact-content', (req, res) => {
       const artifacts = getAllArtifacts(project.folder);
       if (artifacts.some(a => a.path === filePath)) { allowed = true; break; }
     }
-    if (!allowed) return res.status(403).json({ error: 'Not an artifact file' });
+    if (!allowed) return res.status(403).json({ error: 'Not an artifact file', code: 'FORBIDDEN' });
 
-    if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'File not found' });
+    if (!fs.existsSync(filePath)) return res.status(404).json({ error: 'File not found', code: 'NOT_FOUND' });
 
     const content = fs.readFileSync(filePath, 'utf-8');
     const stat = fs.statSync(filePath);
     res.json({ path: filePath, name: path.basename(filePath), content, size: stat.size, modifiedAt: stat.mtime.getTime() });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err }, 'artifact-content error');
+    res.status(500).json({ error: 'Failed to fetch artifact content', code: 'INTERNAL_ERROR' });
   }
 });
 
 // ============================================================
-// MCPs — collect MCP servers from all editors + match tool calls
+// MCPs
 // ============================================================
 
-// Cache: MCP server tool lists are queried once at startup via initMcpToolsCache()
-let _mcpToolsCache = null; // { servers, serverToolResults, toolToServer, serverToolPatterns }
+let _mcpToolsCache = null;
 
 async function initMcpToolsCache() {
   const { getAllMCPServers } = require('./editors');
@@ -532,7 +696,8 @@ async function initMcpToolsCache() {
     try {
       const tools = await queryMcpServerTools(server);
       return { server, tools };
-    } catch {
+    } catch (err) {
+      logger.warn({ err, server: server.name }, 'MCP server tool query failed');
       return { server, tools: [] };
     }
   });
@@ -559,23 +724,21 @@ async function initMcpToolsCache() {
 
 app.initMcpToolsCache = initMcpToolsCache;
 
-app.get('/api/mcps', async (req, res) => {
+apiRoute('get', '/mcps', async (req, res) => {
   try {
     const db = cache.getDb();
 
-    // Use cached MCP tool data (queried once at startup)
     if (!_mcpToolsCache) await initMcpToolsCache();
     const { servers, serverToolResults, toolToServer, serverToolPatterns } = _mcpToolsCache;
 
-    // 3. Get tool call stats from the SQLite cache
     const toolRows = db.prepare(`
       SELECT tc.tool_name, tc.source, tc.chat_id, tc.folder, tc.timestamp, c.name as chat_name
       FROM tool_calls tc JOIN chats c ON tc.chat_id = c.id
       ORDER BY tc.timestamp DESC
     `).all();
 
-    const toolCallMap = {}; // toolName -> { count, editors: Set, sessions: Set, folders: Set }
-    const sessionMap = {};  // chatId -> { ... }
+    const toolCallMap = {};
+    const sessionMap = {};
 
     for (const row of toolRows) {
       const name = row.tool_name;
@@ -600,7 +763,6 @@ app.get('/api/mcps', async (req, res) => {
       sessionMap[row.chat_id].tools[name] = (sessionMap[row.chat_id].tools[name] || 0) + 1;
     }
 
-    // 4. Build tool call summary
     const toolCalls = Object.entries(toolCallMap)
       .map(([name, data]) => ({
         name,
@@ -611,36 +773,23 @@ app.get('/api/mcps', async (req, res) => {
       }))
       .sort((a, b) => b.count - a.count);
 
-    // 5. Match tool calls to MCP servers using actual queried tool names.
-    //    Editors prefix MCP tool names in various ways:
-    //    - Windsurf: mcp{N}_{toolName}  (e.g. mcp1_query-docs)
-    //    - Cursor:   mcp_{ServerName}_{toolName}  (e.g. mcp_Figma_get_figma_data)
-    //    - VS Code:  mcp_{sanitizedId}_{toolName}  (e.g. mcp_io_github_byt_execute_sql)
-    //    - Others:   {server}_{sep}_{toolName}  (e.g. prompts_chat__search_prompts)
-    //
-    //    IMPORTANT: Only match tool calls that have an explicit MCP prefix.
-    //    Tool calls without a prefix (e.g. "read_file", "edit_file") are built-in
-    //    editor tools even if an MCP server happens to expose a tool with the same name.
     const matchedTools = {};
 
     for (const tc of toolCalls) {
       const tcName = tc.name;
       let serverName = null;
 
-      // Pattern 1: Windsurf — mcp{N}_{toolName}
       const windsurfMatch = tcName.match(/^mcp(\d+)_(.+)$/);
       if (windsurfMatch) {
         const stripped = windsurfMatch[2];
         serverName = toolToServer[stripped];
         if (!serverName) {
-          // Fallback: search all server tool sets
           for (const [sn, toolSet] of Object.entries(serverToolPatterns)) {
             if (toolSet.has(stripped.toLowerCase())) { serverName = sn; break; }
           }
         }
       }
 
-      // Pattern 2: Cursor — mcp_{ServerName}_{toolName}
       if (!serverName) {
         const cursorMatch = tcName.match(/^mcp_([^_]+)_(.+)$/);
         if (cursorMatch) {
@@ -651,7 +800,6 @@ app.get('/api/mcps', async (req, res) => {
               serverName = sn; break;
             }
           }
-          // Even if we can't verify the tool, the prefix confirms it's an MCP call
           if (!serverName) {
             for (const s of servers) {
               if (s.name.toLowerCase() === sName.toLowerCase()) { serverName = s.name; break; }
@@ -660,11 +808,8 @@ app.get('/api/mcps', async (req, res) => {
         }
       }
 
-      // Pattern 3: VS Code / generic — mcp_{sanitizedServerId}_{toolName}
-      //   Server IDs like "io.github.f/prompts.chat-mcp" become "io_github_f_prompts_chat_mcp"
       if (!serverName && tcName.startsWith('mcp_') && !tcName.match(/^mcp\d/)) {
-        const suffix = tcName.slice(4).toLowerCase(); // after "mcp_"
-        // First try matching via queried tool sets
+        const suffix = tcName.slice(4).toLowerCase();
         for (const [sn, toolSet] of Object.entries(serverToolPatterns)) {
           for (const tool of toolSet) {
             if (suffix.endsWith('_' + tool) || suffix.endsWith(tool)) {
@@ -673,18 +818,14 @@ app.get('/api/mcps', async (req, res) => {
           }
           if (serverName) break;
         }
-        // Fallback: match by sanitized server name (for servers whose tools couldn't be queried)
-        //   VS Code may truncate sanitized server IDs, so find the best (longest) prefix match
         if (!serverName) {
           let bestLen = 0;
           let bestServer = null;
           for (const s of servers) {
             const sanitized = s.name.toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_');
-            // Full sanitized name match
             if (suffix.startsWith(sanitized + '_') && sanitized.length > bestLen) {
               bestLen = sanitized.length; bestServer = s.name;
             }
-            // Truncated prefix: suffix must start with at least 60% of sanitized name
             const minLen = Math.max(6, Math.ceil(sanitized.length * 0.6));
             for (let len = sanitized.length; len >= minLen; len--) {
               const prefix = sanitized.slice(0, len);
@@ -697,7 +838,6 @@ app.get('/api/mcps', async (req, res) => {
         }
       }
 
-      // Pattern 4: Double-underscore separator — {server_name}__{toolName}
       if (!serverName) {
         const sepMatch = tcName.match(/^(.+?)__(.+)$/);
         if (sepMatch) {
@@ -714,12 +854,10 @@ app.get('/api/mcps', async (req, res) => {
       }
     }
 
-    // 6. Top sessions by tool calls
     const topSessions = Object.values(sessionMap)
       .sort((a, b) => b.totalToolCalls - a.totalToolCalls)
       .slice(0, 50);
 
-    // 7. Per-project MCP stats
     const projects = cache.getCachedProjects({ hiddenFolders: getHiddenFolders() });
     const projectMcpConfigs = [
       { file: '.mcp.json', editor: 'claude-code', label: 'Claude Code' },
@@ -747,18 +885,18 @@ app.get('/api/mcps', async (req, res) => {
             serverCount: Object.keys(mcpServers).length,
             serverNames: Object.keys(mcpServers),
           });
-        } catch { /* skip invalid configs */ }
+        } catch (err) {
+          logger.warn({ err, configPath }, 'Failed to parse MCP config');
+        }
       }
       if (configs.length === 0) continue;
 
-      // Count MCP tool calls from this project's sessions
       const projToolCalls = toolRows.filter(r => r.folder === proj.folder);
       const mcpToolCallCount = projToolCalls.filter(r => {
         const n = r.tool_name;
         return n.startsWith('mcp') || n.includes('__');
       }).length;
 
-      // Which configured servers are used (matched to tool calls)
       const configuredServerNames = new Set(configs.flatMap(c => c.serverNames));
       const matchedServerNames = [];
       for (const sn of configuredServerNames) {
@@ -796,19 +934,34 @@ app.get('/api/mcps', async (req, res) => {
       },
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err }, 'mcps error');
+    res.status(500).json({ error: 'Failed to fetch MCPs', code: 'INTERNAL_ERROR' });
   }
 });
 
-app.get('/api/all-projects', (req, res) => {
+apiRoute('get', '/all-projects', validateQuery(dateEditorSchema), (req, res) => {
   try {
-    res.json(cache.getCachedProjects({ ...parseDateOpts(req.query), includeHidden: true }));
+    const q = req.validatedQuery || req.query;
+    res.json(cache.getCachedProjects({ ...parseDateOpts(q), includeHidden: true }));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err }, 'all-projects error');
+    res.status(500).json({ error: 'Failed to fetch all projects', code: 'INTERNAL_ERROR' });
   }
 });
 
-// SPA fallback
+// ============================================================
+// Global error handler (must be last middleware)
+// ============================================================
+
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, _next) => {
+  logger.error({ err, method: req.method, url: req.url }, 'Unhandled server error');
+  if (!res.headersSent) {
+    res.status(500).json({ error: 'Internal server error', code: 'INTERNAL_ERROR' });
+  }
+});
+
+// SPA fallback (must be after all API routes)
 app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });

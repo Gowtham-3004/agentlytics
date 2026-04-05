@@ -1,0 +1,28 @@
+services:
+  agentlytics:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: server
+    image: agentlytics:latest
+    ports:
+      - "${PORT:-4637}:4637"
+    volumes:
+      # Persist analytics cache and config
+      - "${HOME}/.agentlytics:/home/agentlytics/.agentlytics"
+      # Mount editor data directories read-only (add more as needed)
+      - "${HOME}/.cursor:/home/agentlytics/.cursor:ro"
+      - "${HOME}/.config:/home/agentlytics/.config:ro"
+    environment:
+      PORT: "${PORT:-4637}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+      NODE_ENV: "${NODE_ENV:-production}"
+      # Optional: RELAY_PASSWORD for multi-user relay mode
+      # RELAY_PASSWORD: "${RELAY_PASSWORD}"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4637/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

@@ -12,6 +12,7 @@ const cursorAgent = require('./cursor-agent');
 const commandcode = require('./commandcode');
 const goose = require('./goose');
 const kiro = require('./kiro');
+const logger = require('../logger');
 
 const editors = [cursor, windsurf, antigravity, claude, vscode, zed, opencode, codex, gemini, copilot, cursorAgent, commandcode, goose, kiro];
 
@@ -33,7 +34,9 @@ function getAllChats(opts = {}) {
     try {
       const editorChats = editor.getChats();
       chats.push(...editorChats);
-    } catch { /* skip broken adapters */ }
+    } catch (err) {
+      logger.warn({ adapter: editor.name, err: err.message }, 'Editor adapter getChats() failed — skipping');
+    }
   }
 
   chats.sort((a, b) => {
@@ -81,7 +84,9 @@ async function getAllUsage(opts = {}) {
       // Windsurf returns an array (one per variant), Cursor returns a single object
       if (Array.isArray(usage)) results.push(...usage);
       else results.push(usage);
-    } catch { /* skip broken adapters */ }
+    } catch (err) {
+      logger.warn({ adapter: editor.name, err: err.message }, 'Editor adapter getUsage() failed — skipping');
+    }
   }
   return results;
 }
@@ -102,7 +107,9 @@ function getAllArtifacts(folder, opts = {}) {
     if (typeof editor.getArtifacts !== 'function') continue;
     try {
       artifacts.push(...editor.getArtifacts(folder));
-    } catch { /* skip broken adapters */ }
+    } catch (err) {
+      logger.warn({ adapter: editor.name, folder, err: err.message }, 'Editor adapter getArtifacts() failed — skipping');
+    }
   }
 
   // General / shared artifact files (not tied to any specific editor)
@@ -146,7 +153,9 @@ function getAllMCPServers(projectFolders = [], opts = {}) {
     if (typeof editor.getMCPServers !== 'function') continue;
     try {
       servers.push(...editor.getMCPServers());
-    } catch { /* skip broken adapters */ }
+    } catch (err) {
+      logger.warn({ adapter: editor.name, err: err.message }, 'Editor adapter getMCPServers() failed — skipping');
+    }
   }
 
   // 2. Scan project folders for project-level MCP configs
