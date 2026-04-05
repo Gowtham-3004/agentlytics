@@ -1,9 +1,9 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useSearchParams, useNavigate } from 'react-router-dom'
-import { Search, Filter, List, FolderOpen, ChevronDown, ChevronRight, X, AlertTriangle } from 'lucide-react'
+import { Search, Filter, List, FolderOpen, ChevronDown, ChevronRight, X, AlertTriangle, Download } from 'lucide-react'
 import { Chart as ChartJS, ArcElement, CategoryScale, LinearScale, PointElement, LineElement, BarElement, Tooltip, Legend, Filler } from 'chart.js'
 import { Line, Doughnut, Bar } from 'react-chartjs-2'
-import { fetchChats } from '../lib/api'
+import { fetchChats, exportSessionsCsv } from '../lib/api'
 import { editorColor, editorLabel, formatNumber, formatCost, formatDate, dateRangeToApiParams } from '../lib/constants'
 import { useTheme } from '../lib/theme'
 import KpiCard from '../components/KpiCard'
@@ -16,6 +16,13 @@ import PageHeader from '../components/PageHeader'
 ChartJS.register(ArcElement, CategoryScale, LinearScale, PointElement, LineElement, BarElement, Tooltip, Legend, Filler)
 
 const MONO = 'JetBrains Mono, monospace'
+
+function formatDuration(ms) {
+  const h = Math.floor(ms / 3600000)
+  const m = Math.floor((ms % 3600000) / 60000)
+  if (h > 0) return `${h}h${m > 0 ? ` ${m}m` : ''}`
+  return `${m}m`
+}
 
 // Custom Chart.js plugin: drag-to-select range on x-axis
 const dragSelectPlugin = {
@@ -107,6 +114,7 @@ export default function Sessions({ overview }) {
   const [chats, setChats] = useState([])
   const [total, setTotal] = useState(0)
   const [search, setSearch] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
   const [editor, setEditor] = useState(searchParams.get('editor') || '')
@@ -122,22 +130,23 @@ export default function Sessions({ overview }) {
     if (start && end) setDateRange([start, end].sort())
   }, [])
 
+  // Debounce search input — wait 300ms before triggering server fetch
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search), 300)
+    return () => clearTimeout(t)
+  }, [search])
+
   useEffect(() => {
     setLoading(true)
-    fetchChats({ editor, limit: 1000, ...dateRangeToApiParams(apiDateRange) }).then(data => {
-      setChats(data.chats)
-      setTotal(data.total)
+    fetchChats({ editor, search: debouncedSearch || null, limit: 1000, ...dateRangeToApiParams(apiDateRange) }).then(data => {
+      setChats(data.chats || [])
+      setTotal(data.total || 0)
       setLoading(false)
     })
-  }, [editor, apiDateRange])
+  }, [editor, debouncedSearch, apiDateRange])
 
-  const searchFiltered = search
-    ? chats.filter(c =>
-        (c.name || '').toLowerCase().includes(search.toLowerCase()) ||
-        (c.folder || '').toLowerCase().includes(search.toLowerCase()) ||
-        c.id.toLowerCase().includes(search.toLowerCase())
-      )
-    : chats
+  // searchFiltered is now just chats (server already filtered by search)
+  const searchFiltered = chats
 
   // Apply date range filter
   const filtered = useMemo(() => {
@@ -288,6 +297,9 @@ export default function Sessions({ overview }) {
       </td>
       <td className="py-2 px-3 text-[12px] font-mono text-right" style={{ color: c.cost > 0 ? 'var(--c-text2)' : 'var(--c-text3)' }}>
         {c.cost > 0 ? formatCost(c.cost) : ''}
+      </td>
+      <td className="py-2 px-3 text-[12px] font-mono whitespace-nowrap" style={{ color: 'var(--c-text3)' }}>
+        {c.durationMs > 60000 ? formatDuration(c.durationMs) : ''}
       </td>
       <td className="py-2 px-3 text-[12px] whitespace-nowrap" style={{ color: 'var(--c-text3)' }}>
         {formatDate(c.lastUpdatedAt || c.createdAt)}
@@ -462,6 +474,14 @@ export default function Sessions({ overview }) {
           <span className="text-[11px]" style={{ color: 'var(--c-text3)' }}>
             {loading ? 'loading...' : `${filtered.length} of ${total}`}
           </span>
+          <button
+            onClick={() => exportSessionsCsv({ editor: editor || undefined, search: debouncedSearch || undefined, ...dateRangeToApiParams(apiDateRange) })}
+            className="flex items-center gap-1 px-2 py-1 text-[11px] transition"
+            style={{ color: 'var(--c-text3)', border: '1px solid var(--c-border)' }}
+            title="Export sessions as CSV"
+          >
+            <Download size={11} /> CSV
+          </button>
         {/* Server-side date range filter */}
         <div className="ml-auto"><DateRangePicker value={apiDateRange} onChange={setApiDateRange} /></div>
       </div>
@@ -479,6 +499,7 @@ export default function Sessions({ overview }) {
                 <th className="text-left py-2 px-3 font-medium">model</th>
                 <th className="text-left py-2 px-3 font-medium">context</th>
                 <th className="text-right py-2 px-3 font-medium">est. cost</th>
+                <th className="text-left py-2 px-3 font-medium">duration</th>
                 <th className="text-left py-2 px-3 font-medium">updated</th>
               </tr>
             </thead>

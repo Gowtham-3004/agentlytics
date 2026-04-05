@@ -163,4 +163,14 @@ function getMCPServers() {
   return [];
 }
 
-module.exports = { name, labels, getChats, getMessages, getMCPServers };
+function getArtifacts(folder) {
+  const { scanArtifacts } = require('./base');
+  return scanArtifacts(folder, {
+    editor: 'commandcode',
+    label: 'Command Code',
+    files: ['COMMANDCODE.md', '.commandcode/instructions.md'],
+    dirs: [],
+  });
+}
+
+module.exports = { name, labels, getChats, getMessages, getMCPServers, getArtifacts };

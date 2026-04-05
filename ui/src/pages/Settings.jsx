@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
-import { Settings as SettingsIcon, EyeOff, Eye, FolderOpen, Search, ShieldCheck, ShieldOff, AlertTriangle, X } from 'lucide-react'
+import { Settings as SettingsIcon, EyeOff, Eye, FolderOpen, Search, ShieldCheck, ShieldOff, AlertTriangle, X, Cpu } from 'lucide-react'
 import { fetchConfig, updateConfig, fetchAllProjects } from '../lib/api'
-import { editorLabel, formatNumber, formatDate } from '../lib/constants'
+import { editorLabel, formatNumber, formatDate, EDITOR_MODULES } from '../lib/constants'
 import EditorIcon from '../components/EditorIcon'
 import SectionTitle from '../components/SectionTitle'
 import AnimatedLoader from '../components/AnimatedLoader'
@@ -28,6 +28,33 @@ export default function Settings() {
   }
 
   const hiddenProjects = config.hiddenProjects || []
+  const disabledEditors = config.disabledEditors || []
+  const pricingFreshness = config.pricingFreshness || {}
+
+  const hideAllProjects = async () => {
+    setSaving(true)
+    const newConfig = await updateConfig({ hiddenProjects: projects.map(p => p.folder) })
+    setConfig(newConfig)
+    setSaving(false)
+  }
+
+  const showAllProjects = async () => {
+    setSaving(true)
+    const newConfig = await updateConfig({ hiddenProjects: [] })
+    setConfig(newConfig)
+    setSaving(false)
+  }
+
+  const toggleEditor = async (editorName) => {
+    setSaving(true)
+    const isDisabled = disabledEditors.includes(editorName)
+    const updated = isDisabled
+      ? disabledEditors.filter(e => e !== editorName)
+      : [...disabledEditors, editorName]
+    const newConfig = await updateConfig({ disabledEditors: updated })
+    setConfig(newConfig)
+    setSaving(false)
+  }
 
   const toggleProject = async (folder) => {
     setSaving(true)
@@ -87,6 +114,16 @@ export default function Settings() {
         </div>
       </div>
 
+      {pricingFreshness.stale && (
+        <div className="flex items-start gap-2 px-3 py-2 text-[11px] rounded" style={{ background: 'rgba(245,158,11,0.06)', border: '1px solid rgba(245,158,11,0.2)', color: '#f59e0b' }}>
+          <AlertTriangle size={12} className="mt-0.5 shrink-0" />
+          <span>
+            Pricing data is <strong>{pricingFreshness.staleDays} days old</strong> (last verified {pricingFreshness.lastVerified}).
+            Run <code className="font-mono px-1" style={{ background: 'rgba(245,158,11,0.1)' }}>npx agentlytics sync-pricing --write</code> to update.
+          </span>
+        </div>
+      )}
+
       <div className="card overflow-hidden">
         <div className="px-3 py-2 flex items-center justify-between" style={{ borderBottom: '1px solid var(--c-border)' }}>
           <SectionTitle>
@@ -98,6 +135,26 @@ export default function Settings() {
               <span className="text-[10px] px-1.5 py-0.5" style={{ background: 'rgba(239,68,68,0.08)', color: '#ef4444', border: '1px solid rgba(239,68,68,0.15)' }}>
                 {hiddenProjects.length} hidden
               </span>
+            )}
+            <button
+              onClick={hideAllProjects}
+              disabled={saving || hiddenProjects.length === projects.length}
+              className="text-[10px] px-2 py-0.5 transition"
+              style={{ color: 'var(--c-text3)', border: '1px solid var(--c-border)' }}
+              title="Hide all projects"
+            >
+              Hide all
+            </button>
+            {hiddenProjects.length > 0 && (
+              <button
+                onClick={showAllProjects}
+                disabled={saving}
+                className="text-[10px] px-2 py-0.5 transition"
+                style={{ color: 'var(--c-accent)', border: '1px solid var(--c-border)' }}
+                title="Show all projects"
+              >
+                Show all
+              </button>
             )}
             <div className="relative">
               <Search size={11} className="absolute left-2 top-1/2 -translate-y-1/2" style={{ color: 'var(--c-text3)' }} />
@@ -124,6 +181,26 @@ export default function Settings() {
           <div className="text-center py-6 text-[12px]" style={{ color: 'var(--c-text3)' }}>no projects match filter</div>
         )}
       </div>
+      <div className="card overflow-hidden">
+        <div className="px-3 py-2 flex items-center justify-between" style={{ borderBottom: '1px solid var(--c-border)' }}>
+          <SectionTitle>
+            <Cpu size={11} className="inline mr-1" />
+            editors ({EDITOR_MODULES.length})
+          </SectionTitle>
+          {disabledEditors.length > 0 && (
+            <span className="text-[10px] px-1.5 py-0.5" style={{ background: 'rgba(239,68,68,0.08)', color: '#ef4444', border: '1px solid rgba(239,68,68,0.15)' }}>
+              {disabledEditors.length} disabled
+            </span>
+          )}
+        </div>
+        <div className="text-[11px] px-3 py-1.5" style={{ color: 'var(--c-text3)', borderBottom: '1px solid var(--c-border)', background: 'var(--c-bg3)' }}>
+          Disabled editors are excluded from all scanning, stats, and analytics. Changes take effect on the next resync.
+        </div>
+        {EDITOR_MODULES.map(e => (
+          <EditorRow key={e.name} editor={e} disabled={disabledEditors.includes(e.name)} onToggle={toggleEditor} saving={saving} />
+        ))}
+      </div>
+
       {showConfirm && (
         <ConfirmModal
           enabling={!subscriptionAccess}
@@ -187,6 +264,42 @@ function ConfirmModal({ enabling, saving, onConfirm, onCancel }) {
             {saving ? 'Saving...' : enabling ? 'Yes, enable' : 'Yes, disable'}
           </button>
         </div>
+      </div>
+    </div>
+  )
+}
+
+function EditorRow({ editor: e, disabled, onToggle, saving }) {
+  return (
+    <div
+      className="flex items-center gap-3 px-3 py-2 transition"
+      style={{
+        borderBottom: '1px solid var(--c-border)',
+        opacity: disabled ? 0.5 : 1,
+      }}
+      onMouseEnter={ev => ev.currentTarget.style.background = 'var(--c-bg3)'}
+      onMouseLeave={ev => ev.currentTarget.style.background = 'transparent'}
+    >
+      <button
+        onClick={() => onToggle(e.name)}
+        disabled={saving}
+        className="shrink-0 p-1 rounded transition hover:bg-[var(--c-bg)]"
+        style={{ color: disabled ? '#ef4444' : 'var(--c-text3)', border: '1px solid var(--c-border)' }}
+        title={disabled ? 'Enable this editor' : 'Disable this editor'}
+      >
+        {disabled ? <EyeOff size={12} /> : <Eye size={12} />}
+      </button>
+      <EditorIcon source={e.sources[0]} size={14} />
+      <div className="flex-1 text-[12px] font-medium" style={{ color: disabled ? 'var(--c-text3)' : 'var(--c-white)' }}>
+        {e.label}
+      </div>
+      <div className="flex items-center gap-1">
+        {e.sources.map(src => (
+          <span key={src} className="text-[9px] px-1.5 py-0.5 rounded font-mono"
+            style={{ background: 'var(--c-bg3)', color: 'var(--c-text3)', border: '1px solid var(--c-border)' }}>
+            {src}
+          </span>
+        ))}
       </div>
     </div>
   )

@@ -210,4 +210,14 @@ function getMCPServers() {
   return results;
 }
 
-module.exports = { name, labels, getChats, getMessages, getMCPServers };
+function getArtifacts(folder) {
+  const { scanArtifacts } = require('./base');
+  return scanArtifacts(folder, {
+    editor: 'zed',
+    label: 'Zed',
+    files: ['ZEDAGENT.md'],
+    dirs: ['.zed'],
+  });
+}
+
+module.exports = { name, labels, getChats, getMessages, getMCPServers, getArtifacts };

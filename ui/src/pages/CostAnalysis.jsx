@@ -1,9 +1,9 @@
 import { useState, useEffect, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { DollarSign, TrendingUp, Cpu, FolderOpen, AlertTriangle } from 'lucide-react'
+import { DollarSign, TrendingUp, Cpu, FolderOpen, AlertTriangle, Download, Lightbulb } from 'lucide-react'
 import { Chart as ChartJS, ArcElement, CategoryScale, LinearScale, PointElement, LineElement, BarElement, Tooltip, Legend, Filler } from 'chart.js'
 import { Line, Doughnut, Bar } from 'react-chartjs-2'
-import { fetchCostAnalytics, fetchOverview } from '../lib/api'
+import { fetchCostAnalytics, fetchOverview, exportCostsCsv } from '../lib/api'
 import { editorColor, editorLabel, formatNumber, formatCost, formatDate, dateRangeToApiParams } from '../lib/constants'
 import { useTheme } from '../lib/theme'
 import KpiCard from '../components/KpiCard'
@@ -117,6 +117,14 @@ export default function CostAnalysis({ overview }) {
             <option key={e.id} value={e.id}>{editorLabel(e.id)} ({e.count})</option>
           ))}
         </select>
+        <button
+          onClick={() => exportCostsCsv({ editor: editor || undefined, ...dateRangeToApiParams(apiDateRange) })}
+          className="flex items-center gap-1 px-2 py-1 text-[11px] transition"
+          style={{ color: 'var(--c-text3)', border: '1px solid var(--c-border)' }}
+          title="Export cost breakdown as CSV"
+        >
+          <Download size={11} /> CSV
+        </button>
         <div className="ml-auto"><DateRangePicker value={apiDateRange} onChange={setApiDateRange} /></div>
       </PageHeader>
 
@@ -344,11 +352,70 @@ export default function CostAnalysis({ overview }) {
               </span>
             ))}
           </div>
+          <p className="mt-2 text-[10px]" style={{ color: 'var(--c-text3)' }}>
+            Run <code className="font-mono px-1" style={{ background: 'var(--c-bg3)' }}>npx agentlytics sync-pricing --write</code> to update model pricing data.
+          </p>
         </div>
       )}
 
+      {/* Cost optimization suggestions */}
+      <CostSuggestions byModel={byModel} totalCost={totalCost} />
+
       {/* Chat sidebar */}
       <ChatSidebar chatId={selectedChatId} onClose={() => setSelectedChatId(null)} />
+    </div>
+  )
+}
+
+// Model downgrade suggestions based on current usage
+const CHEAPER_ALTERNATIVES = [
+  { from: 'claude-opus', to: 'claude-sonnet', savings: 0.80 },
+  { from: 'claude-sonnet', to: 'claude-haiku', savings: 0.94 },
+  { from: 'gpt-4o', to: 'gpt-4o-mini', savings: 0.93 },
+  { from: 'gpt-4-turbo', to: 'gpt-4o-mini', savings: 0.92 },
+  { from: 'gemini-1.5-pro', to: 'gemini-1.5-flash', savings: 0.90 },
+  { from: 'gemini-2.0-flash', to: 'gemini-2.0-flash-lite', savings: 0.75 },
+]
+
+function CostSuggestions({ byModel, totalCost }) {
+  const suggestions = useMemo(() => {
+    if (!byModel || byModel.length === 0 || totalCost === 0) return []
+    return CHEAPER_ALTERNATIVES.flatMap(({ from, to, savings }) => {
+      const match = byModel.find(m => m.model.toLowerCase().includes(from))
+      if (!match || match.sessions < 5 || match.cost < 0.05) return []
+      return [{
+        from: match.model,
+        to,
+        sessions: match.sessions,
+        currentCost: match.cost,
+        potentialSavings: match.cost * savings,
+      }]
+    }).slice(0, 3)
+  }, [byModel, totalCost])
+
+  if (suggestions.length === 0) return null
+
+  return (
+    <div className="card p-3">
+      <SectionTitle>
+        <Lightbulb size={11} className="inline mr-1" style={{ color: '#22c55e' }} />
+        optimization suggestions
+      </SectionTitle>
+      <div className="space-y-2 mt-2">
+        {suggestions.map((s, i) => (
+          <div key={i} className="flex items-center gap-3 text-[11px] px-2 py-1.5 rounded" style={{ background: 'rgba(34,197,94,0.05)', border: '1px solid rgba(34,197,94,0.12)' }}>
+            <Lightbulb size={10} style={{ color: '#22c55e', flexShrink: 0 }} />
+            <span style={{ color: 'var(--c-text2)' }}>
+              Switch <span className="font-mono" style={{ color: 'var(--c-white)' }}>{s.from}</span> → <span className="font-mono" style={{ color: '#22c55e' }}>{s.to}</span>
+              {' '}for {s.sessions} sessions
+            </span>
+            <span className="ml-auto font-mono font-medium" style={{ color: '#22c55e' }}>
+              save ~{formatCost(s.potentialSavings)}
+            </span>
+          </div>
+        ))}
+        <p className="text-[10px] mt-1" style={{ color: 'var(--c-text3)' }}>Savings are rough estimates. Cheaper models may produce different quality results for complex tasks.</p>
+      </div>
     </div>
   )
 }

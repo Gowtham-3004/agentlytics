@@ -38,6 +38,26 @@ export const EDITOR_LABELS = {
   'kiro': 'Kiro',
 };
 
+// Canonical list of editor modules for per-editor scanning toggle in Settings.
+// name = module identifier (matches config's disabledEditors values).
+// sources = all chat source strings produced by that module.
+export const EDITOR_MODULES = [
+  { name: 'cursor',       label: 'Cursor',        sources: ['cursor'] },
+  { name: 'windsurf',     label: 'Windsurf',       sources: ['windsurf', 'windsurf-next'] },
+  { name: 'antigravity',  label: 'Antigravity',    sources: ['antigravity'] },
+  { name: 'claude',       label: 'Claude Code',    sources: ['claude-code', 'claude'] },
+  { name: 'vscode',       label: 'VS Code',        sources: ['vscode', 'vscode-insiders'] },
+  { name: 'zed',          label: 'Zed',            sources: ['zed'] },
+  { name: 'opencode',     label: 'OpenCode',       sources: ['opencode'] },
+  { name: 'codex',        label: 'Codex',          sources: ['codex'] },
+  { name: 'gemini-cli',   label: 'Gemini CLI',     sources: ['gemini-cli'] },
+  { name: 'copilot-cli',  label: 'Copilot CLI',    sources: ['copilot-cli'] },
+  { name: 'cursor-agent', label: 'Cursor Agent',   sources: ['cursor-agent'] },
+  { name: 'commandcode',  label: 'Command Code',   sources: ['commandcode'] },
+  { name: 'goose',        label: 'Goose',          sources: ['goose'] },
+  { name: 'kiro',         label: 'Kiro',           sources: ['kiro'] },
+];
+
 export function editorColor(src) {
   return EDITOR_COLORS[src] || '#6b7280';
 }

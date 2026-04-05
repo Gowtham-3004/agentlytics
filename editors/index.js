@@ -23,10 +23,13 @@ for (const editor of editors) {
 
 /**
  * Get all chats from all editor adapters, sorted by most recent first.
+ * Pass opts.disabledEditors (string[]) to skip specific editor modules by name.
  */
-function getAllChats() {
+function getAllChats(opts = {}) {
+  const disabled = new Set(opts.disabledEditors || []);
   const chats = [];
   for (const editor of editors) {
+    if (disabled.size > 0 && disabled.has(editor.name)) continue;
     try {
       const editorChats = editor.getChats();
       chats.push(...editorChats);
@@ -64,10 +67,13 @@ function resetCaches() {
 /**
  * Get usage / quota data from all editors that support it.
  * Returns an array of usage objects, one per editor/variant.
+ * Pass opts.disabledEditors (string[]) to skip specific editor modules by name.
  */
-async function getAllUsage() {
+async function getAllUsage(opts = {}) {
+  const disabled = new Set(opts.disabledEditors || []);
   const results = [];
   for (const editor of editors) {
+    if (disabled.size > 0 && disabled.has(editor.name)) continue;
     if (typeof editor.getUsage !== 'function') continue;
     try {
       const usage = await editor.getUsage();
@@ -83,13 +89,16 @@ async function getAllUsage() {
 /**
  * Get all artifacts for a given project folder from all editors.
  * Also scans for general/shared artifact files (plan.md, etc.).
+ * Pass opts.disabledEditors (string[]) to skip specific editor modules by name.
  */
-function getAllArtifacts(folder) {
+function getAllArtifacts(folder, opts = {}) {
   const { scanArtifacts } = require('./base');
+  const disabled = new Set(opts.disabledEditors || []);
   const artifacts = [];
 
   // Collect from each editor that implements getArtifacts
   for (const editor of editors) {
+    if (disabled.size > 0 && disabled.has(editor.name)) continue;
     if (typeof editor.getArtifacts !== 'function') continue;
     try {
       artifacts.push(...editor.getArtifacts(folder));
@@ -122,15 +131,18 @@ function getAllArtifacts(folder) {
 /**
  * Get all MCP servers from all editors.
  * Also scans project folders for project-level MCP configs (.mcp.json, .cursor/mcp.json, etc.)
+ * Pass opts.disabledEditors (string[]) to skip specific editor modules by name.
  */
-function getAllMCPServers(projectFolders = []) {
+function getAllMCPServers(projectFolders = [], opts = {}) {
   const { parseMcpConfigFile } = require('./base');
   const path = require('path');
   const fs = require('fs');
+  const disabled = new Set(opts.disabledEditors || []);
   const servers = [];
 
   // 1. Collect global MCP servers from each editor
   for (const editor of editors) {
+    if (disabled.size > 0 && disabled.has(editor.name)) continue;
     if (typeof editor.getMCPServers !== 'function') continue;
     try {
       servers.push(...editor.getMCPServers());
